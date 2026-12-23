@@ -1,0 +1,21 @@
+# secrets & session
+config.json
+*.session
+*.session-journal
+*.session.bak
+*.session.old
+
+# media / partial
+*.part
+*.mp4
+*.mov
+tg-media/
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# os
+.DS_Store
+Thumbs.db

@@ -1,0 +1,10 @@
+{
+  "api_id": 0,
+  "api_hash": "YOUR_API_HASH",
+  "session": "pandora",
+  "dest": "",
+  "source": "",
+  "premium": false,
+  "proxy": "http://127.0.0.1:7897",
+  "upload_limit_gb": 2
+}
