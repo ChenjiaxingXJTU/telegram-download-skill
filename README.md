@@ -2,7 +2,8 @@
 
 实战验证的 Telegram 视频下载提速方案：**MTProto 直连被压制时，换浏览器 Web 通道可提速约 100 倍**；并附带速度监控、断点续传、并行实验工具。
 
-> 实测环境：Windows + Clash 代理 + Telethon；结论时间 2026-10 ~ 2026-12。
+> 实测环境：Windows + Clash 代理 + Telethon；结论时间 2026-10 ~ 2026-12。  
+> 最近一次实战补充（2026-12-24）：速度监控阈值、双流并行复测、`.part` 断点续传、超时与浏览器会话冲突。
 
 ---
 
@@ -116,6 +117,19 @@ python dl_resumable.py --adopt "D:\path\to\partial.mp4" "https://t.me/c/..."
 - **同账号双协程并发**：聚合约 +40~73%（1150 → 1990 kbps），值得一试  
 - **不要开多进程**：Telethon session 是 SQLite 单进程锁，会 `database is locked`  
 - **不要指望 12 连接分片**：共享配额，聚合不变  
+
+### 运维与会话注意（2026-12-24 实战）
+
+| 坑 | 现象 | 正确做法 |
+|---|---|---|
+| 后台任务 2h 超时 | 大文件（>1.5GB）必被杀 | 用 `dl_resumable.py`，超时后从 `.part` 续；或拆小任务 |
+| 会话重启带走后台进程 | 日志停更数小时、无 python 进程 | 查文件 mtime + `tasklist`；`.part` 还在就能续 |
+| `download_media` 被杀 | 只留半截 `xxx.mp4`（无 `.part`） | `dl_resumable.py --adopt <半截文件> <链接>` |
+| 与用户抢浏览器 | 多开 web.telegram.org → `many sessions so conflict` | 用户在用浏览器时不要 CDP/多开页面；大文件优先让用户用篡改猴手点 |
+| MTProto vs 篡改猴 | MTProto ~2Mbps，篡改猴/浏览器 MB/s 级 | **大文件直接浏览器篡改猴**，MTProto 留给无人值守小文件批量 |
+| 超 2GB 文件 | 2282 MiB 超上传线 | ffmpeg 两轮：1080p/CRF28 → 仍超则 720p/CRF30；原片保留 |
+
+**通道选择经验**：几百 MB 以上、人在机器前 → 篡改猴浏览器通道；无人值守批量、可接受 ~2Mbps → MTProto + 断点续传 + 速度监控。
 
 ---
 
