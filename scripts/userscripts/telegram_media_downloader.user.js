@@ -4,7 +4,7 @@
 // @name:zh-CN   Telegram 受限图片视频下载器
 // @name:zh-TW   Telegram 受限圖片影片下載器
 // @name:ru      Telegram: загрузчик медиафайлов
-// @version      2.03
+// @version      2.04
 // @namespace    https://github.com/Neet-Nestor/Telegram-Media-Downloader
 // @description  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
 // @description:en  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
@@ -317,8 +317,27 @@
           totalSize = expectedSize;
         }
       }
-      if (!res.body) throw downloadError("errorEmpty");
-      reader = res.body.getReader();
+      let body = null;
+      try { body = res.body; } catch { body = null; }
+      if (!body) {
+        // Firefox 跨 compartment 的 Response（如页面 fetch 的 blob: 地址）读 body 会被拒，
+        // 退回 arrayBuffer() 整体读取（图片/GIF 等小文件走这里）。
+        const buf = await res.arrayBuffer();
+        const data = new Uint8Array(buf);
+        const received = data.byteLength;
+        if (!received || (expectedSize !== undefined && received !== expectedSize)) {
+          throw downloadError("errorIncomplete");
+        }
+        clearTimeout(timer);
+        if (options.write) await options.write(data);
+        checkAborted();
+        options.onProgress?.(offset + received, totalSize ?? received);
+        return {
+          blob: options.write ? null : new Blob([data], { type: mime }),
+          mime, totalSize: totalSize ?? received, nextOffset: offset + received,
+        };
+      }
+      reader = body.getReader();
       controller.signal.addEventListener("abort", () => {
         reader.cancel().catch(() => {});
       }, { once: true });
