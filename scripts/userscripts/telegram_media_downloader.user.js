@@ -4,7 +4,7 @@
 // @name:zh-CN   Telegram 受限图片视频下载器
 // @name:zh-TW   Telegram 受限圖片影片下載器
 // @name:ru      Telegram: загрузчик медиафайлов
-// @version      2.04
+// @version      2.05
 // @namespace    https://github.com/Neet-Nestor/Telegram-Media-Downloader
 // @description  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
 // @description:en  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
@@ -240,15 +240,28 @@
   const DOWNLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
   // Firefox 上 Tampermonkey 沙箱里的 fetch 不经过页面的 Service Worker，
   // WebA 的 /a/progressive/... 依赖页面 SW 才有响应，直连服务器会 302。
-  const pageFetch = (() => {
+  // 沙箱直接传对象给 unsafeWindow.fetch 会触发跨 compartment 权限错误，
+  // 需要 cloneInto 克隆到页面 realm，AbortSignal 也要用页面 realm 的。
+  const pageFetch = (url, init) => {
     try {
-      const pageWindow = typeof unsafeWindow === "undefined" ? window : unsafeWindow;
-      if (pageWindow && typeof pageWindow.fetch === "function") {
-        return (url, init) => pageWindow.fetch(url, init);
+      const w = typeof unsafeWindow === "undefined" ? window : unsafeWindow;
+      if (w && typeof w.fetch === "function") {
+        if (typeof cloneInto === "function") {
+          const cloned = cloneInto({ headers: init.headers, redirect: init.redirect }, w);
+          if (init.signal) {
+            const pageAc = new w.AbortController();
+            const sig = init.signal;
+            if (sig.aborted) pageAc.abort();
+            else sig.addEventListener("abort", () => { try { pageAc.abort(); } catch {} }, { once: true });
+            cloned.signal = pageAc.signal;
+          }
+          return w.fetch(cloneInto(url, w), cloned);
+        }
+        return w.fetch(url, init);
       }
     } catch {}
-    return (url, init) => fetch(url, init);
-  })();
+    return fetch(url, init);
+  };
   const fetchMediaPart = async (url, offset, total, kind, options = {}) => {
     const controller = new AbortController();
     const abort = () => controller.abort(options.signal.reason);
