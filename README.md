@@ -163,7 +163,10 @@ python dl_resumable.py --adopt "D:\path\to\partial.mp4" "https://t.me/c/..."
     ├── dl_parallel_test.py   ← 并行带宽实验
     ├── download_msg.py       ← 最简下载
     ├── tg_utils.py           ← 公共工具
-    └── config.example.json   ← 配置模板
+    ├── config.example.json   ← 配置模板
+    └── userscripts/
+        ├── tg_batch_downloader.user.js        ← 批量下载器（Tampermonkey）
+        └── telegram_media_downloader.user.js  ← TMD 2.02 修复版（WebK/WebA 检测、302 兜底）
 ```
 
 ## 更多
