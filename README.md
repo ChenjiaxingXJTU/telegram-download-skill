@@ -51,7 +51,7 @@
 
 1. **TMD 脚本**（Tampermonkey）：每条媒体旁下载按钮 + 进度面板  
 2. **⚡ 注入按钮**：点开视频 → 右上角 → `fetch(blob)` 保存  
-3. **📦 批量面板**：贴多条链接自动逐条下载  
+3. **📦 批量面板**：贴多条链接自动逐条下载（基于 Web A `/a/`，`data-message-id` 精确定位消息，Service Worker 分块 Range 拉取，见 [`scripts/userscripts/`](scripts/userscripts/)）
 
 参考实现见 [`scripts/`](scripts/) 中基于 CDP 的驱动脚本思路；完整油猴脚本见实战经验文档。
 

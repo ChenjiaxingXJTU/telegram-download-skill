@@ -2,11 +2,11 @@
 // @name         TG 批量下载器（贴链接自动下载）
 // @name:en      TG Batch Downloader (paste links)
 // @namespace    https://github.com/neet-nestor/telegram-media-downloader
-// @version      1.1
-// @description  在 web.telegram.org 右上角加面板：粘贴多条 t.me 消息链接，自动逐条打开、等流加载完整、保存到下载目录。与 TMD 并存。
+// @version      1.6
+// @description  在 web.telegram.org 右上角加面板：粘贴多条 t.me 消息链接，自动逐条打开并下载视频/图片。基于 Web A（/a/），与 TMD 并存。
 // @author       local
 // @match        https://web.telegram.org/*
-// @grant        none
+// @grant        unsafeWindow
 // @run-at       document-idle
 // ==/UserScript==
 (function () {
@@ -52,50 +52,62 @@
   const refreshDone = () => { document.getElementById('tgba_done').textContent = ls.get(DONE, []).length; };
   refreshDone();
 
-  // ---------- 核心流程 ----------
-  // WebK 加载锚点消息后，视口顶部的 bubble 即目标
-  const targetBubble = (ts) => {
-    const bubbles = [...document.querySelectorAll('.bubble')];
-    let best = null, bestDiff = 1e18;
-    for (const b of bubbles) {
-      const t = parseInt(b.dataset.timestamp || '0');
-      const diff = Math.abs(t - ts);
-      if (diff < bestDiff) { bestDiff = diff; best = b; }
-    }
-    return bestDiff < 3600 ? best : null; // 1 小时容差
-  };
-
-  const waitViewerComplete = async (maxMs = 300000) => {
-    const t0 = Date.now();
-    while (Date.now() - t0 < maxMs) {
-      const v = document.querySelector('.media-viewer video, .media-viewer-whole video, .VideoPlayer video')
-        || document.querySelector('video');
-      if (v && v.duration > 0) {
-        let b = 0;
-        try { if (v.buffered.length) b = v.buffered.end(v.buffered.length - 1); } catch (e) {}
-        if (b >= v.duration - 1) return { src: v.src || v.querySelector('source')?.src || '', dur: v.duration };
+  // ---------- 网络 ----------
+  // Firefox 上 Tampermonkey 沙箱里的 fetch 不经过页面的 Service Worker，
+  // WebA 的 /a/progressive/... 依赖页面 SW 才有响应，直连服务器会 302。
+  // 沙箱对象直接传给 unsafeWindow.fetch 会触发跨 compartment 权限错误，
+  // 需要 cloneInto 克隆到页面 realm。
+  const pageFetch = (url, init) => {
+    try {
+      const w = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+      if (w && typeof w.fetch === 'function') {
+        if (typeof cloneInto === 'function') {
+          const cloned = cloneInto({ headers: init.headers, redirect: init.redirect, credentials: init.credentials }, w);
+          return w.fetch(cloneInto(url, w), cloned);
+        }
+        return w.fetch(url, init);
       }
-      await sleep(2000);
-    }
-    return null;
+    } catch {}
+    return fetch(url, init);
   };
 
-  // Telegram 媒体地址会 302 跳到 CDN；显式 follow，且不带 credentials，
-  // 避免跨域跳转时 CDN 返回 ACAO:* 导致带凭据请求被浏览器拒绝。
-  const saveBlob = async (url, name) => {
-    const r = await fetch(url, { credentials: 'omit', redirect: 'follow' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const ct = (r.headers.get('Content-Type') || '').toLowerCase();
-    if (ct.includes('text/html')) throw new Error(`收到 HTML 页（HTTP ${r.status}），可能被代理/跳转拦截`);
-    const buf = await r.arrayBuffer();
-    if (!buf.byteLength) throw new Error('响应为空');
+  // WebA 的 progressive 地址由页面 Service Worker 按 Range 分块提供，
+  // 不带 Range 会直接 NetworkError，必须分块循环拉取。
+  const saveBlob = async (url, name, mime) => {
+    const CHUNK = 4 * 1024 * 1024;
+    const parts = [];
+    let offset = 0;
+    let total = null;
+    for (;;) {
+      const r = await pageFetch(url, {
+        headers: { Range: `bytes=${offset}-${offset + CHUNK - 1}` },
+        redirect: 'follow',
+      });
+      if (r.status !== 200 && r.status !== 206) throw new Error(`HTTP ${r.status}`);
+      const ct = (r.headers.get('Content-Type') || '').toLowerCase();
+      if (ct.includes('text/html')) throw new Error(`收到 HTML 页（HTTP ${r.status}），可能被代理/跳转拦截`);
+      const buf = await r.arrayBuffer();
+      if (!buf.byteLength) throw new Error('响应为空');
+      parts.push(new Uint8Array(buf));
+      offset += buf.byteLength;
+      const cr = r.headers.get('Content-Range');
+      if (cr) {
+        const m = /\/(\d+)$/.exec(cr);
+        if (m) total = Number(m[1]);
+      }
+      if (r.status === 200) break;                    // 服务器不支持 Range，一次给全
+      if (total !== null && offset >= total) break;   // 分块取完
+      if (total === null && buf.byteLength < CHUNK) break; // 无总大小时短响应视为结束
+    }
+    const size = parts.reduce((s, p) => s + p.byteLength, 0);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([buf], { type: 'video/mp4' }));
+    a.href = URL.createObjectURL(new Blob(parts, { type: mime }));
     a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
-    return buf.byteLength;
+    return size;
   };
 
+  // ---------- 核心流程（WebA）----------
   const parseLinks = (text) => {
     const out = [];
     for (const line of text.split('\n')) {
@@ -105,55 +117,159 @@
     return out;
   };
 
-  const processNext = async () => {
-    const q = ls.get(Q, []);
-    if (!q.length) { ls.set(CUR, null); status('队列空'); return; }
-    const item = q[0];
-    const cur = ls.get(CUR, null);
-    if (!cur || cur.mid !== item.mid) {
-      ls.set(CUR, { ...item, phase: 'nav' });
-      status(`导航到消息 ${item.mid}…（页面将刷新）`);
-      location.href = `https://web.telegram.org/k/#${item.peer}/${item.mid}`;
-      return; // 页面刷新，脚本重新注入后从 phase 继续
+  const findMessage = (mid) => document.querySelector(`.Message[data-message-id="${mid}"]`);
+
+  const clickMedia = async (msg) => {
+    msg.scrollIntoView({ block: 'center' });
+    // 图片懒加载：等待 img.full-media 出现（canvas 缩略图点击无效）
+    const t0 = Date.now();
+    while (!msg.querySelector('video, img.full-media') && Date.now() - t0 < 15000) {
+      await sleep(500);
     }
-    // 已在消息页（含刷新后重入）：打开媒体查看器并等流完整
-    const tsMeta = cur.ts;
-    const b = tsMeta ? targetBubble(tsMeta) : null;
-    if (!b) {
-      // 兜底：点开视口第一个带媒体的 bubble
-      const media = document.querySelector('.bubble .attachment, .bubble .media-video, .bubble .album-item');
-      if (!media) { status('未找到媒体，3s 后重试'); await sleep(3000); return processNext(); }
-      media.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-    } else {
-      const media = b.querySelector('.attachment, .media-container, .album-item, .media-video, .album-item-media');
-      (media || b).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-    }
-    ls.set(CUR, { ...item, phase: 'stream' });
-    status(`消息 ${item.mid} 流加载中…（最多 5 分钟）`);
-    const res = await waitViewerComplete();
-    if (!res) {
-      status('流超时，跳过该条');
-    } else {
-      status(`流完整 ${res.dur.toFixed(0)}s，保存中…`);
-      try {
-        const bytes = await saveBlob(res.src, `tgbatch_${item.mid}.mp4`);
-        status(`✅ ${item.mid}: ${(bytes / 1048576).toFixed(1)} MB 已保存`);
-        const d = ls.get(DONE, []); d.push(item.mid); ls.set(DONE, d); refreshDone();
-      } catch (err) {
-        status(`❌ ${item.mid}: 保存失败（${err && err.message || err}）`);
+    const video = msg.querySelector('video');
+    if (video) { video.click(); return true; }
+    const img = msg.querySelector('img.full-media');
+    if (img) { img.click(); return true; }
+    const inner = msg.querySelector('.media-inner');
+    if (inner) { inner.click(); return true; }
+    return false;
+  };
+
+  const waitViewer = async (maxMs = 60000) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < maxMs) {
+      const slide = document.querySelector('#MediaViewer .MediaViewerSlide--active');
+      if (slide) {
+        const v = slide.querySelector('.VideoPlayer video, video');
+        if (v && v.duration > 0 && (v.src || v.currentSrc)) {
+          return { kind: 'video', src: v.src || v.currentSrc, dur: v.duration };
+        }
+        const img = slide.querySelector('.MediaViewerContent > div > img, img');
+        if (img && img.src) return { kind: 'image', src: img.src };
       }
+      await sleep(1000);
     }
-    // 下一条
-    const rest = q.slice(1); ls.set(Q, rest); ls.set(CUR, null);
-    if (rest.length) { status('3s 后处理下一条…（页面刷新）'); await sleep(3000); location.reload(); }
-    else { status('🎉 队列全部完成'); ls.set(CUR, null); }
+    return null;
+  };
+
+  const closeViewer = () => {
+    // 只在查看器打开时关闭；Escape 会把整个聊天关掉，不能盲发
+    if (!document.querySelector('#MediaViewer')) return;
+    document.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true,
+    }));
+  };
+
+  let busy = false;
+
+  // WebA 只在初始加载时读取 hash（不支持 #peer/mid），用时间戳查询串强制整页刷新
+  const navigateTo = (item) => {
+    const target = `https://web.telegram.org/a/?_=${Date.now()}#${item.peer}`;
+    if (location.href === target) location.reload();
+    else location.href = target;
+  };
+
+  // 目标消息不在 DOM 时，向上滚动加载更早历史
+  const scrollToLoad = async (mid, maxAttempts = 40) => {
+    let lastHeight = -1;
+    for (let i = 0; i < maxAttempts; i++) {
+      if (findMessage(mid)) return true;
+      const any = document.querySelector('.Message');
+      let sc = document.querySelector('.MessageList');
+      if (!sc && any) {
+        sc = any.parentElement;
+        while (sc && sc !== document.body) {
+          const st = getComputedStyle(sc);
+          if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && sc.scrollHeight > sc.clientHeight + 10) break;
+          sc = sc.parentElement;
+        }
+      }
+      if (!sc || sc === document.body) return !!findMessage(mid);
+      sc.scrollTop = 0;
+      await sleep(1500);
+      if (findMessage(mid)) return true;
+      // 历史加载完毕（高度不再增长）则停止
+      if (sc.scrollHeight === lastHeight) {
+        await sleep(1500);
+        if (sc.scrollHeight === lastHeight) break;
+      }
+      lastHeight = sc.scrollHeight;
+    }
+    return !!findMessage(mid);
+  };
+
+  const finishItem = (note) => {
+    const q = ls.get(Q, []);
+    const rest = q.slice(1);
+    ls.set(Q, rest); ls.set(CUR, null);
+    if (note) status(note);
+    return rest.length > 0;
+  };
+
+  const runItem = async (item) => {
+    const cur = ls.get(CUR, null);
+    const inDom = !!findMessage(item.mid);
+    if (!cur || cur.mid !== item.mid) {
+      if (!inDom) {
+        ls.set(CUR, { ...item, phase: 'nav' });
+        status(`打开消息 ${item.mid}…（页面将刷新）`);
+        navigateTo(item);
+        return false; // 整页刷新后自动续跑
+      }
+      ls.set(CUR, { ...item, phase: 'viewer' });
+    }
+    // 刚整页刷新时消息列表需要时间加载
+    const t0 = Date.now();
+    while (!document.querySelector('.Message') && Date.now() - t0 < 30000) await sleep(1000);
+    let msg = findMessage(item.mid);
+    if (!msg) {
+      status(`消息 ${item.mid} 不在当前视图，滚动加载历史中…`);
+      await scrollToLoad(item.mid);
+      msg = findMessage(item.mid);
+    }
+    if (!msg) return finishItem(`❌ ${item.mid}: 未找到目标消息，跳过；`);
+    if (!(await clickMedia(msg))) return finishItem(`❌ ${item.mid}: 消息内无媒体，跳过；`);
+    ls.set(CUR, { ...item, phase: 'viewer' });
+    status(`消息 ${item.mid} 查看器打开中…`);
+    const res = await waitViewer();
+    if (!res) { closeViewer(); return finishItem(`❌ ${item.mid}: 查看器未就绪，跳过；`); }
+    const isVideo = res.kind === 'video';
+    status(`消息 ${item.mid} 下载中（${isVideo ? Math.round(res.dur) + 's' : '图片'}）…`);
+    try {
+      const bytes = await saveBlob(res.src, `tgbatch_${item.mid}.${isVideo ? 'mp4' : 'jpg'}`,
+        isVideo ? 'video/mp4' : 'image/jpeg');
+      const d = ls.get(DONE, []); d.push(item.mid); ls.set(DONE, d); refreshDone();
+      closeViewer();
+      return finishItem(`✅ ${item.mid}: ${(bytes / 1048576).toFixed(1)} MB 已保存；`);
+    } catch (err) {
+      closeViewer();
+      return finishItem(`❌ ${item.mid}: 保存失败（${err && err.message || err}）；`);
+    }
+  };
+
+  const processNext = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      for (;;) {
+        const q = ls.get(Q, []);
+        if (!q.length) return;
+        const cont = await runItem(q[0]);
+        if (!cont) return;
+        await sleep(1500);
+      }
+    } catch (e) {
+      status('出错：' + (e && e.message || e));
+    } finally {
+      busy = false;
+    }
   };
 
   document.getElementById('tgba_start').onclick = () => {
     const links = parseLinks(document.getElementById('tgba_links').value);
     if (!links.length) { status('没有可解析的链接'); return; }
     ls.set(Q, links); ls.set(CUR, null);
-    status(`队列 ${links.length} 条，开始…（页面将刷新）`);
+    status(`队列 ${links.length} 条，开始…`);
     setTimeout(() => processNext(), 500);
   };
   document.getElementById('tgba_stop').onclick = () => {
@@ -161,22 +277,7 @@
   };
 
   // 页面加载后自动续跑
-  const cur = ls.get(CUR, null);
-  const q = ls.get(Q, []);
-  if (q.length) {
-    // 已在消息页：读视口顶部 bubble 的 timestamp 写回 cur.ts，再走流程
-    setTimeout(async () => {
-      if (cur && cur.mid === q[0].mid) {
-        const bubbles = [...document.querySelectorAll('.bubble')];
-        let ts = null;
-        for (const b of bubbles) {
-          const r = b.getBoundingClientRect();
-          if (r.top > 40 && r.top < 300) { ts = parseInt(b.dataset.timestamp || '0'); break; }
-        }
-        if (ts) { const c = ls.get(CUR, {}); c.ts = ts; ls.set(CUR, c); }
-      }
-      status('自动续跑…');
-      processNext();
-    }, 3000);
+  if (ls.get(Q, []).length) {
+    setTimeout(() => { status('自动续跑…'); processNext(); }, 3000);
   }
 })();
