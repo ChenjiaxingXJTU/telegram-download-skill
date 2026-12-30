@@ -4,7 +4,7 @@
 // @name:zh-CN   Telegram 受限图片视频下载器
 // @name:zh-TW   Telegram 受限圖片影片下載器
 // @name:ru      Telegram: загрузчик медиафайлов
-// @version      2.02
+// @version      2.03
 // @namespace    https://github.com/Neet-Nestor/Telegram-Media-Downloader
 // @description  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
 // @description:en  Download images, GIFs, videos, and voice messages on the Telegram webapp from private channels that disable downloading and restrict saving content
@@ -17,6 +17,7 @@
 // @match        https://web.telegram.org/*
 // @match        https://webk.telegram.org/*
 // @match        https://webz.telegram.org/*
+// @grant        unsafeWindow
 // @icon         https://img.icons8.com/color/452/telegram-app--v5.png
 // @downloadURL https://update.greasyfork.org/scripts/446342/Telegram%20Media%20Downloader.user.js
 // @updateURL https://update.greasyfork.org/scripts/446342/Telegram%20Media%20Downloader.meta.js
@@ -237,6 +238,17 @@
   const contentRangeRegex = /^bytes (\d+)-(\d+)\/(\d+)$/;
   const REFRESH_DELAY = 2000;
   const DOWNLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
+  // Firefox 上 Tampermonkey 沙箱里的 fetch 不经过页面的 Service Worker，
+  // WebA 的 /a/progressive/... 依赖页面 SW 才有响应，直连服务器会 302。
+  const pageFetch = (() => {
+    try {
+      const pageWindow = typeof unsafeWindow === "undefined" ? window : unsafeWindow;
+      if (pageWindow && typeof pageWindow.fetch === "function") {
+        return (url, init) => pageWindow.fetch(url, init);
+      }
+    } catch {}
+    return (url, init) => fetch(url, init);
+  })();
   const fetchMediaPart = async (url, offset, total, kind, options = {}) => {
     const controller = new AbortController();
     const abort = () => controller.abort(options.signal.reason);
@@ -260,7 +272,7 @@
       let res;
       let requestUrl = url;
       for (let hop = 0; hop < 5; hop++) {
-        res = await fetch(requestUrl, {
+        res = await pageFetch(requestUrl, {
           headers: { Range: range },
           signal: controller.signal,
           redirect: "follow",
